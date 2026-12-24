@@ -1,6 +1,5 @@
 import { ethers } from "ethers";
 import resolverAbi from "./abi/resolverAbi.json" with { type: "json" };
-import ensAbi from "./abi/ens.json" with { type: "json" };
 import { Content, NotFoundError, EnsResolverError } from "./types.js";
 import { decodeContentHash, isEmpty, decodeDnsLink, decodeContent } from "./utils/index.js";
 import memoize from "memoizee";
@@ -8,20 +7,21 @@ import memoize from "memoizee";
 const domainsCacheMs = 5 * 60 * 1000;
 
 /**
- * ENS parameters
- * Last updated March 2020
+ * ENS Universal Resolver, the entry point to resolve both ENSv1 and ENSv2 names.
+ * It is a proxy owned by the ENS DAO, so its address does not change on upgrades
  */
-const ensAddress = "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e";
+const universalResolverAddress = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe";
+export const universalResolverAbi = [
+  "function resolve(bytes name, bytes data) view returns (bytes result, address resolver)",
+  "error ResolverNotFound(bytes name)",
+  "error ResolverNotContract(bytes name, address resolver)",
+  "error UnsupportedResolverProfile(bytes4 selector)",
+  "error ResolverError(bytes errorData)",
+  "error UnreachableName(bytes name)"
+];
+const resolverInterface = new ethers.Interface(resolverAbi);
+
 export const mainnetJsonRpc = "http://execution.mainnet.dncore.dappnode:8545";
-
-const CONTENTHASH_INTERFACE_ID = "0xbc1c58d1";
-const TEXT_INTERFACE_ID = "0x59d1d43c";
-const CONTENT_INTERFACE_ID = "0xd8389dc5";
-const interfaces = [CONTENTHASH_INTERFACE_ID, TEXT_INTERFACE_ID, CONTENT_INTERFACE_ID];
-
-interface InterfacesAvailable {
-  [interfaceHash: string]: boolean;
-}
 
 /**
  * Caches obtaining and validating an eth client
@@ -46,31 +46,17 @@ export function ResolveDomainWithCache(): (domain: string) => Promise<Content> {
  * @returns content object
  */
 export async function resolveDomain(domain: string, provider: ethers.Provider): Promise<Content> {
-  const node = ethers.namehash(domain);
-  const ens = new ethers.Contract(ensAddress, ensAbi, provider);
-  const resolverAddress = await ens.resolver(node);
-  if (parseInt(resolverAddress) === 0) throw new EnsResolverError("resolver not found", { domain });
-
-  const resolver = new ethers.Contract(resolverAddress, resolverAbi, provider);
-  const interfacesAvailable = await getInterfacesAvailable(resolver);
-
   // `contentHash` Main method
-  if (interfacesAvailable[CONTENTHASH_INTERFACE_ID]) {
-    const res: string = await resolver.contenthash(node);
-    if (!isEmpty(res)) return decodeContentHash(res);
-  }
+  const contentHash = await readRecord(domain, provider, "contenthash");
+  if (contentHash && !isEmpty(contentHash)) return decodeContentHash(contentHash);
 
   // `text` Deprecated but it preserved for compatibility
-  if (interfacesAvailable[TEXT_INTERFACE_ID]) {
-    const res: string = await resolver.text(node, "dnslink");
-    if (!isEmpty(res)) return decodeDnsLink(res);
-  }
+  const dnsLink = await readRecord(domain, provider, "text", ["dnslink"]);
+  if (dnsLink && !isEmpty(dnsLink)) return decodeDnsLink(dnsLink);
 
   // `content` Legacy
-  if (interfacesAvailable[CONTENT_INTERFACE_ID]) {
-    const res: string = await resolver.content(node);
-    if (!isEmpty(res)) return decodeContent(res);
-  }
+  const content = await readRecord(domain, provider, "content");
+  if (content && !isEmpty(content)) return decodeContent(content);
 
   throw new NotFoundError("content not configured", { domain });
 }
@@ -78,20 +64,41 @@ export async function resolveDomain(domain: string, provider: ethers.Provider): 
 // Utils
 
 /**
- * Iterates over various interfaces to check if they are available
+ * Reads a record of an ENS domain through the Universal Resolver
  *
- * @param resolver ethjs contract instance
- * @returns interfacesAvailable = {
- *   "0xbc1c58d1": false,
- *   [TEXT_INTERFACE_ID]: true,
- * }
+ * @returns record value, or null if the domain's resolver does not support this record
  */
-async function getInterfacesAvailable(resolver: ethers.Contract): Promise<InterfacesAvailable> {
-  const iAvail: InterfacesAvailable = {};
-  await Promise.all(
-    interfaces.map(async (iHash) => {
-      iAvail[iHash] = await resolver.supportsInterface(iHash);
-    })
-  );
-  return iAvail;
+async function readRecord(
+  domain: string,
+  provider: ethers.Provider,
+  record: "contenthash" | "text" | "content",
+  args: string[] = []
+): Promise<string | null> {
+  const universalResolver = new ethers.Contract(universalResolverAddress, universalResolverAbi, provider);
+  const data = resolverInterface.encodeFunctionData(record, [ethers.namehash(domain), ...args]);
+
+  try {
+    const { result } = await universalResolver.resolve(ethers.dnsEncode(domain, 255), data, { enableCcipRead: true });
+    return resolverInterface.decodeFunctionResult(record, result)[0];
+  } catch (e) {
+    switch (e.revert?.name) {
+      case "ResolverNotFound":
+      case "ResolverNotContract":
+        throw new EnsResolverError("resolver not found", { domain });
+
+      case "UnsupportedResolverProfile":
+        return null;
+
+      case "ResolverError": {
+        const errorData: string = e.revert.args.errorData;
+        // Old resolvers revert without data on unknown methods. Offchain resolvers
+        // may fail with any error for `content`, since it predates them
+        if (errorData === "0x" || record === "content") return null;
+        // The name is still in ENSv1 and has no resolver there
+        if (universalResolver.interface.parseError(errorData)?.name === "UnreachableName")
+          throw new EnsResolverError("resolver not found", { domain });
+      }
+    }
+    throw e;
+  }
 }

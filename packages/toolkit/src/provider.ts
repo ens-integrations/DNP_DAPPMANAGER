@@ -1,4 +1,4 @@
-import { JsonRpcProvider, FetchRequest } from "ethers";
+import { JsonRpcProvider, FetchRequest, isCallException } from "ethers";
 
 type EndpointState = {
   url: string;
@@ -55,6 +55,9 @@ export class MultiUrlJsonRpcProvider extends JsonRpcProvider {
       try {
         return await this.sendRequest(ep, errors, method, params);
       } catch (err) {
+        // A revert is the answer of the contract, not an endpoint failure.
+        // ethers needs its data for CCIP-Read and to detect ENS names that do not exist
+        if (isCallException(err) && err.data) throw err;
         continue;
       }
     }
